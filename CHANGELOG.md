@@ -1,5 +1,33 @@
 # nvencFFX - Changelog
 
+## [2.1.1] - 2026-12-03
+- **Audio**:
+    - Added new audio output options: **MP3 320** (`libmp3lame` 320 kbps), **FLAC**, **ALAC**, and **WAV** (`pcm_s16le`), including bitrate/size estimation support.
+- **Interface**:
+    - Long stream descriptions and status messages in the **Stream Selection** window now wrap inside the list instead of clipping past the window edge.
+
+## [2.1.0] - 2026-11-21
+- **Presets**:
+    - Grouped shipped presets into category subfolders (`audio`, `scale`, `tools`, `vfx`, `video`) and replaced the flat preset dropdown with a searchable category accordion menu.
+- **Batch Converter**:
+    - Added the **Save in input folder** option to save converted files alongside their source files;
+    - Kept the destination folder name visible when long output paths are shown.
+
+## [2.0.3] - 2026-11-15
+- **Fixes**:
+    - Re-selecting the same custom preset now reloads its saved settings;
+    - Checking **Copy** in **Additional Options (Trimming)** now preserves the current audio selection (such as `Disable` or custom codecs) instead of resetting it to `Source`.
+
+## [2.0.2] - 2026-10-23
+- **Presets**:
+    - Added the `superview_stretch` preset with the GoPro SuperView GLSL shader (`presets/shaders/superview.glsl`).
+
+## [2.0.1] - 2026-10-22
+- **Batch Converter**:
+    - Added drag-and-drop support for folders (recursively collecting supported video files);
+- **Presets**:
+    - Added the `netflix_dv_p5_to_sdr` preset for converting Dolby Vision Profile 5 content to SDR.
+
 ## [2.0.0] - 2026-10-12
 - **Rewritten in Rust**:
     - nvencFFX has been rewritten from Python (CustomTkinter) in Rust (egui). The interface, settings and presets stay the same;
