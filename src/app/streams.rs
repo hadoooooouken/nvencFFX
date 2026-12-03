@@ -12,7 +12,7 @@ use crate::core::{probe, streams::{self, Streams}};
 use crate::ui::{
     dialogs::{self, Kind},
     theme::{colors, dimensions},
-    widgets::{ButtonKind, button, checkbox, place, row},
+    widgets::{ButtonKind, button, checkbox_wrapped, place, row},
 };
 use super::{Action, NvencFfxApp};
 
@@ -235,8 +235,10 @@ impl NvencFfxApp {
 fn stream_list(ui: &mut Ui, load: &Load, checked: &mut [bool]) {
     let centered = |ui: &mut Ui, text: &str, color, pad: f32| {
         ui.add_space(pad);
-        let r = row(ui, dimensions::WIDGET_HEIGHT);
-        ui.painter().text(r.center(), Align2::CENTER_CENTER, text, FontId::proportional(13.0), color);
+        let wrap_width = (ui.available_width() - 20.0).max(50.0);
+        let galley = ui.painter().layout(text.to_owned(), FontId::proportional(13.0), color, wrap_width);
+        let r = row(ui, galley.size().y.max(dimensions::WIDGET_HEIGHT));
+        ui.painter().galley(r.center() - galley.size() / 2.0, galley, color);
         ui.add_space(pad);
     };
     let streams = match load {
@@ -264,8 +266,15 @@ fn stream_list(ui: &mut Ui, load: &Load, checked: &mut [bool]) {
         ui.add_space(5.0);
         for (stream, value) in list.iter().zip(checks.by_ref()) {
             ui.add_space(2.0);
-            let r = row(ui, dimensions::CHECKBOX_SIZE);
-            place(ui, r.with_min_x(r.min.x + 25.0), |ui| checkbox(ui, value, &stream.text));
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), dimensions::CHECKBOX_SIZE),
+                egui::Layout::left_to_right(egui::Align::Min),
+                |ui| {
+                    ui.add_space(25.0);
+                    let max_w = (ui.available_width() - 10.0).max(1.0);
+                    checkbox_wrapped(ui, value, &stream.text, max_w);
+                },
+            );
             ui.add_space(2.0);
         }
     }
@@ -381,5 +390,31 @@ mod tests {
         app.open_streams(&ctx);
         assert!(app.dialog.is_none());
         assert_eq!(app.streams.as_ref().unwrap().input, file);
+    }
+
+    #[test]
+    fn long_stream_descriptions_wrap_inside_the_window() {
+        let output = "  Stream #0:0[0x1](eng): Video: h264 (Main) (avc1 / 0x31637661), yuv420p(progressive), 356x532 [SAR 1:1 DAR 89:133], 29.97 fps, 29.97 tbr, 16k tbn (default)\n  Stream #0:1[0x2](eng): Audio: aac (HE-AAC) (mp4a / 0x6134706D), 44100 Hz, stereo, fltp, 48 kb/s (default)";
+        let mut app = NvencFfxApp::default();
+        loaded(&mut app, output);
+
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply_theme(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, WINDOW_SIZE)),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.streams_window_ui(ui));
+        out.textures_delta.clear();
+
+        let mut max_x = 0.0_f32;
+        for s in &out.shapes {
+            if let egui::Shape::Text(t) = &s.shape {
+                max_x = max_x.max(t.visual_bounding_rect().max.x);
+            }
+        }
+        let list_right = WINDOW_SIZE.x - 15.0;
+        assert!(max_x > 0.0, "no text shapes found");
+        assert!(max_x <= list_right, "text extended past list box: {max_x} > {list_right}");
     }
 }

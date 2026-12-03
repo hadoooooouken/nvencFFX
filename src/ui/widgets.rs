@@ -353,38 +353,46 @@ pub fn edit_text(
 // Check box / radio button
 // ---------------------------------------------------------------------------
 
-fn control_with_label(ui: &mut Ui, box_size: f32, text: &str) -> (Rect, Rect, Response, Arc<Galley>) {
-    let galley = layout_text(ui, text, body_font(), colors::LABEL_TEXT);
+fn control_with_label(
+    ui: &mut Ui,
+    box_size: f32,
+    text: &str,
+    wrap_width: f32,
+) -> (Rect, Rect, Response, Arc<Galley>) {
+    let galley = ui.painter().layout(text.to_owned(), body_font(), colors::LABEL_TEXT, wrap_width);
+    let first_line_h = galley.rows.first().map_or(galley.size().y, |r| r.height());
+    let line_center = (box_size / 2.0).max(first_line_h / 2.0);
+    let text_top = line_center - first_line_h / 2.0;
     let size = vec2(
         box_size + dimensions::CONTROL_TEXT_GAP + galley.size().x,
-        box_size.max(galley.size().y),
+        box_size.max(text_top + galley.size().y),
     );
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let box_rect = Rect::from_center_size(
-        pos2(rect.min.x + box_size / 2.0, rect.center().y),
+        pos2(rect.min.x + box_size / 2.0, rect.min.y + line_center),
         Vec2::splat(box_size),
     );
     (rect, box_rect, response, galley)
 }
 
 fn paint_control_label(ui: &Ui, box_rect: Rect, galley: Arc<Galley>) {
+    let first_line_h = galley.rows.first().map_or(galley.size().y, |r| r.height());
     let pos = pos2(
         box_rect.max.x + dimensions::CONTROL_TEXT_GAP,
-        box_rect.center().y - galley.size().y / 2.0,
+        box_rect.center().y - first_line_h / 2.0,
     );
     ui.painter().galley(pos, galley, colors::LABEL_TEXT);
 }
 
-/// Checkbox: 24px rounded box, 3px grey border; filled green with a checkmark
-/// when on. Hovering fills the box with the hover green.
-pub fn checkbox(ui: &mut Ui, value: &mut bool, text: &str) -> Response {
-    checkbox_enabled(ui, value, text, true)
-}
-
-/// [`checkbox`] that can be disabled: grey border and text, not clickable.
-pub fn checkbox_enabled(ui: &mut Ui, value: &mut bool, text: &str, enabled: bool) -> Response {
+fn checkbox_with_wrap(
+    ui: &mut Ui,
+    value: &mut bool,
+    text: &str,
+    enabled: bool,
+    wrap_width: f32,
+) -> Response {
     let (_, box_rect, mut response, mut galley) =
-        control_with_label(ui, dimensions::CHECKBOX_SIZE, text);
+        control_with_label(ui, dimensions::CHECKBOX_SIZE, text, wrap_width);
     if enabled && response.clicked() {
         *value = !*value;
         response.mark_changed();
@@ -399,7 +407,7 @@ pub fn checkbox_enabled(ui: &mut Ui, value: &mut bool, text: &str, enabled: bool
             Stroke::new(dimensions::CHECKBOX_BORDER, colors::ENTRY_BORDER),
             StrokeKind::Inside,
         );
-        galley = layout_text(ui, text, body_font(), colors::TEXT_DISABLED);
+        galley = painter.layout(text.to_owned(), body_font(), colors::TEXT_DISABLED, wrap_width);
     } else if response.hovered() {
         painter.rect_filled(box_rect, rounding, colors::HOVER_GREEN);
     } else if *value {
@@ -423,9 +431,27 @@ pub fn checkbox_enabled(ui: &mut Ui, value: &mut bool, text: &str, enabled: bool
     response
 }
 
+/// Checkbox: 24px rounded box, 3px grey border; filled green with a checkmark
+/// when on. Hovering fills the box with the hover green.
+pub fn checkbox(ui: &mut Ui, value: &mut bool, text: &str) -> Response {
+    checkbox_enabled(ui, value, text, true)
+}
+
+/// [`checkbox`] whose label wraps within `max_width` (box + gap + text) across multiple lines.
+pub fn checkbox_wrapped(ui: &mut Ui, value: &mut bool, text: &str, max_width: f32) -> Response {
+    let wrap_width = (max_width - dimensions::CHECKBOX_SIZE - dimensions::CONTROL_TEXT_GAP).max(1.0);
+    checkbox_with_wrap(ui, value, text, true, wrap_width)
+}
+
+/// [`checkbox`] that can be disabled: grey border and text, not clickable.
+pub fn checkbox_enabled(ui: &mut Ui, value: &mut bool, text: &str, enabled: bool) -> Response {
+    checkbox_with_wrap(ui, value, text, enabled, f32::INFINITY)
+}
+
 /// Radio button: 22px circle, 3px grey ring when off, 6px green ring when on.
 pub fn radio(ui: &mut Ui, selected: bool, text: &str) -> Response {
-    let (_, box_rect, response, galley) = control_with_label(ui, dimensions::RADIO_SIZE, text);
+    let (_, box_rect, response, galley) =
+        control_with_label(ui, dimensions::RADIO_SIZE, text, f32::INFINITY);
     let (width, color) = match (selected, response.hovered()) {
         (true, false) => (dimensions::RADIO_BORDER_CHECKED, colors::ACCENT_GREEN),
         (true, true) => (dimensions::RADIO_BORDER_CHECKED, colors::HOVER_GREEN),
@@ -1408,5 +1434,32 @@ mod tests {
                 assert!((inner - 5.0).abs() < 0.6, "inner radius {inner}");
             }
         }
+    }
+
+    #[test]
+    fn checkbox_wrapped_stays_within_max_width_and_toggles() {
+        let ctx = Context::default();
+        let mut checked = false;
+        let mut rect = Rect::NOTHING;
+        let label = "Stream #0[0x1](eng): h264 (Main) (avc1 / 0x31637661), yuv420p(progressive), 356x532 [SAR 1:1 DAR 89:133], 29.97 fps";
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            rect = checkbox_wrapped(ui, &mut checked, label, 260.0).rect;
+        });
+        out.textures_delta.clear();
+        assert!(rect.width() <= 260.0, "width {} exceeded max 260", rect.width());
+        assert!(rect.height() > dimensions::CHECKBOX_SIZE, "expected multi-line height, got {}", rect.height());
+
+        // Clicking on the lower wrapped line toggles the checkbox
+        let click_pos = pos2(rect.center().x, rect.max.y - 4.0);
+        let events = vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton { pos: click_pos, button: PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            egui::Event::PointerButton { pos: click_pos, button: PointerButton::Primary, pressed: false, modifiers: Default::default() },
+        ];
+        let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            checkbox_wrapped(ui, &mut checked, label, 260.0);
+        });
+        out.textures_delta.clear();
+        assert!(checked);
     }
 }
