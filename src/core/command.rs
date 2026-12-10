@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use crate::config::settings::{Settings, VideoCodec};
-use crate::core::streams::{Stream, Streams};
+use crate::core::{probe::PROBE_ARGS, streams::{Stream, Streams}};
 
 /// Inputs to the builder besides the persisted settings.
 pub struct Job<'a> {
@@ -192,6 +192,7 @@ pub fn build(s: &Settings, job: &Job<'_>) -> Result<Vec<String>, String> {
     if s.trim_streamcopy {
         let (trim, other) = if s.precise_trim { (Vec::new(), words(add_opts)) } else { split_trim(add_opts) };
         cmd.extend(trim);
+        extend(&mut cmd, PROBE_ARGS);
         extend(&mut cmd, &["-y", "-i", input]);
         append_mapping(&mut cmd, output, &other, job.streams);
         append_attachments(&mut cmd, output, &other);
@@ -220,6 +221,7 @@ pub fn build(s: &Settings, job: &Job<'_>) -> Result<Vec<String>, String> {
     if s.encoder_threads != "auto" {
         extend(&mut cmd, &["-threads", &s.encoder_threads]);
     }
+    extend(&mut cmd, PROBE_ARGS);
     extend(&mut cmd, &["-y", "-i", input]);
     let encoded_video = append_mapping(&mut cmd, output, &other, job.streams);
 
@@ -398,12 +400,12 @@ pub fn preview_clip(
     let (clip_str, encoded_str) = (clip.to_string_lossy(), encoded.to_string_lossy());
 
     let mid = ((duration - PREVIEW_SECONDS) / 2.0).max(0.0).to_string();
-    let copy = [
-        job.ffmpeg, "-ss", &mid, "-i", job.input, "-map", "0", "-ignore_unknown",
+    let mut copy = vec![job.ffmpeg.to_owned()];
+    extend(&mut copy, PROBE_ARGS);
+    extend(&mut copy, &[
+        "-ss", &mid, "-i", job.input, "-map", "0", "-ignore_unknown",
         "-t", "10", "-c", "copy", "-y", &clip_str,
-    ]
-    .map(str::to_owned)
-    .to_vec();
+    ]);
 
     let clip_job = Job { input: &clip_str, output: &encoded_str, ..*job };
     let mut encode = without_trim(preview(custom, s, &clip_job)?);
@@ -532,7 +534,7 @@ mod tests {
         let cmd = build(&Settings::default(), &job("out.mp4")).unwrap().join(" ");
         assert_eq!(
             cmd,
-            "ffmpeg.exe -hide_banner -hwaccel:v cuda -threads 4 -y -i C:\\in put.mp4 \
+            "ffmpeg.exe -hide_banner -hwaccel:v cuda -threads 4 -probesize 50M -analyzeduration 20M -y -i C:\\in put.mp4 \
              -map 0:v? -map 0:a? -map 0:s? -map_metadata 0 -map_chapters 0 -ignore_unknown \
              -c:s mov_text -c:v copy -c:v:0 hevc_nvenc -preset:v:0 p7 -tune:v:0 hq \
              -profile:v:0 main -tier:v:0 1 -multipass:v:0 qres -split_encode_mode:v:0 forced \
@@ -555,7 +557,7 @@ mod tests {
             assert_eq!(
                 build(&Settings::default(), &job).unwrap().join(" "),
                 format!(
-                    "ffmpeg.exe -hide_banner -hwaccel:v cuda -threads 4 -y -i C:\\in put.mp4 \
+                    "ffmpeg.exe -hide_banner -hwaccel:v cuda -threads 4 -probesize 50M -analyzeduration 20M -y -i C:\\in put.mp4 \
                      -c:v hevc_nvenc -preset:v p7 -tune:v hq -profile:v main -tier:v 1 -multipass:v qres \
                      -split_encode_mode:v forced -spatial-aq:v 1 -temporal-aq:v 1 -rc:v constqp -qp:v 30 \
                      -c:a copy {output}"
@@ -568,7 +570,7 @@ mod tests {
 
         let s = Settings { trim_streamcopy: true, ..Default::default() };
         let cmd = build(&s, &Job { streams: Some(&probed(&[VIDEO])), ..job("o.mp4") }).unwrap().join(" ");
-        assert_eq!(cmd, "ffmpeg.exe -hide_banner -y -i C:\\in put.mp4 -c:v copy -c:a copy o.mp4");
+        assert_eq!(cmd, "ffmpeg.exe -hide_banner -probesize 50M -analyzeduration 20M -y -i C:\\in put.mp4 -c:v copy -c:a copy o.mp4");
     }
 
     #[test]
@@ -672,7 +674,7 @@ mod tests {
             ..Default::default()
         };
         let cmd = build(&s, &job("o.mp4")).unwrap().join(" ");
-        assert!(cmd.starts_with("ffmpeg.exe -hide_banner -ss 1 -to 2 -y -i"));
+        assert!(cmd.starts_with("ffmpeg.exe -hide_banner -ss 1 -to 2 -probesize 50M -analyzeduration 20M -y -i"));
         assert!(cmd.ends_with("-c:s mov_text -c:v copy -c:a copy o.mp4"));
 
         let s_disabled = Settings {
@@ -754,17 +756,17 @@ mod tests {
         assert_eq!(clip.encoded, temp.join("in put_encoded10s.mkv"));
         assert_eq!(
             join(&clip.copy),
-            r#"ffmpeg.exe -ss 30 -i "C:\in put.mp4" -map 0 -ignore_unknown -t 10 -c copy -y "T:\tmp\in put_streamcopy10s.mp4""#
+            r#"ffmpeg.exe -probesize 50M -analyzeduration 20M -ss 30 -i "C:\in put.mp4" -map 0 -ignore_unknown -t 10 -c copy -y "T:\tmp\in put_streamcopy10s.mp4""#
         );
         let encode = join(&clip.encode);
-        assert!(encode.starts_with(r#"ffmpeg.exe -hide_banner -hwaccel:v cuda -threads 4 -y -i "T:\tmp\in put_streamcopy10s.mp4" -map 0 -ignore_unknown -c:v copy"#), "{encode}");
+        assert!(encode.starts_with(r#"ffmpeg.exe -hide_banner -hwaccel:v cuda -threads 4 -probesize 50M -analyzeduration 20M -y -i "T:\tmp\in put_streamcopy10s.mp4" -map 0 -ignore_unknown -c:v copy"#), "{encode}");
         assert!(!encode.contains("-ss") && !encode.contains("-to"));
         assert!(encode.ends_with(r#""T:\tmp\in put_encoded10s.mkv""#));
 
         // A custom command gets the clip swapped in and `-map 0` after its input
         let custom = split("ffmpeg -ss 1 -i a.mp4 -c:v hevc_nvenc b.mp4");
         let clip = preview_clip(Some(&custom), &Settings::default(), &job(""), 4.0, temp).unwrap();
-        assert_eq!(clip.copy[2], "0", "a clip shorter than 10 s starts at 0");
+        assert_eq!(clip.copy[6], "0", "a clip shorter than 10 s starts at 0");
         assert_eq!(
             join(&clip.encode),
             r#"ffmpeg -i "T:\tmp\in put_streamcopy10s.mp4" -map 0 -ignore_unknown -c:v hevc_nvenc "T:\tmp\in put_encoded10s.mp4""#

@@ -72,6 +72,10 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Ve
     })
 }
 
+/// Input probing limits so containers with delayed audio/subtitle streams
+/// (such as high-bitrate MPEG-TS or late DVB/PGS subtitles) are still detected cleanly.
+pub const PROBE_ARGS: &[&str] = &["-probesize", "50M", "-analyzeduration", "20M"];
+
 /// Width and height of the first video stream.
 pub fn resolution(ffprobe: &Path, file: &str) -> Option<(u32, u32)> {
     let mut cmd = hidden_command(ffprobe);
@@ -116,7 +120,7 @@ pub fn media_info(ffprobe: &Path, file: &str) -> String {
 /// than `timeout`.
 pub fn overview(ffprobe: &Path, file: &str, timeout: Option<std::time::Duration>) -> std::io::Result<Option<String>> {
     let mut cmd = hidden_command(ffprobe);
-    cmd.arg("-hide_banner").arg(file);
+    cmd.arg("-hide_banner").args(PROBE_ARGS).arg(file);
     let out = match timeout {
         Some(timeout) => output_with_timeout(cmd, timeout)?,
         None => Some(cmd.stdin(Stdio::null()).output()?),
