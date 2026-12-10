@@ -1,5 +1,9 @@
 # nvencFFX - Changelog
 
+## [2.1.2] - 2026-12-10
+- **Fixes**:
+    - Increased input probing limits (`-probesize 50M -analyzeduration 20M`) for `ffprobe` overview/stream detection and before `-i` in `ffmpeg` commands so high-bitrate MPEG-TS and other containers with delayed audio or subtitle streams are detected and mapped without dropping tracks.
+
 ## [2.1.1] - 2026-12-03
 - **Audio**:
     - Added new audio output options: **MP3 320** (`libmp3lame` 320 kbps), **FLAC**, **ALAC**, and **WAV** (`pcm_s16le`), including bitrate/size estimation support.
