@@ -52,6 +52,41 @@ fn has_sub_codec(args: &[String]) -> bool {
     args.iter().any(|a| a == "-c:s" || a == "-scodec")
 }
 
+fn has_option(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag || a.strip_prefix(flag).is_some_and(|rest| rest.starts_with(':')))
+}
+
+fn build_vf(s: &Settings) -> Result<Option<String>, String> {
+    let mut vf = Vec::new();
+    let fps = if s.fps_option == "custom" {
+        if s.custom_fps.is_empty() {
+            return Err("Please specify custom FPS.".into());
+        }
+        s.custom_fps.as_str()
+    } else {
+        s.fps_option.as_str()
+    };
+    if fps != "source" {
+        vf.push(format!("fps={fps}"));
+    }
+    let width = if s.video_format_option == "custom" {
+        if s.custom_video_width.is_empty() {
+            return Err("Please specify custom video width.".into());
+        }
+        s.custom_video_width.as_str()
+    } else {
+        s.video_format_option.as_str()
+    };
+    if width != "source" {
+        vf.push(format!("scale={width}:-2:flags={}", s.interpolation_algo));
+    }
+    let extra_vf = s.additional_filter_options.trim();
+    if !extra_vf.is_empty() {
+        vf.push(extra_vf.to_owned());
+    }
+    Ok((!vf.is_empty()).then(|| vf.join(",")))
+}
+
 /// Stream mapping + `mov_text` subtitles for non-MKV outputs. Returns the output
 /// video stream to encode while the other video streams are copied, or `None`
 /// when the input has a single video stream.
@@ -212,9 +247,15 @@ pub fn build(s: &Settings, job: &Job<'_>) -> Result<Vec<String>, String> {
     };
     cmd.extend(trim);
 
+    let vf_chain = if other.iter().any(|a| a == "-filter_complex") { None } else { build_vf(s)? };
+    let has_tonemap = vf_chain
+        .as_deref()
+        .is_some_and(|chain| chain.split(',').any(|f| f.trim().starts_with("tonemap=")));
+    let has_hwdownload = vf_chain.as_deref().is_some_and(|chain| chain.contains("hwdownload"));
+
     if s.encoder_hwaccel != "auto" {
         extend(&mut cmd, &["-hwaccel:v", &s.encoder_hwaccel]);
-        if s.encoder_hwaccel == "cuda" && s.cuda_output_format {
+        if s.encoder_hwaccel == "cuda" && s.cuda_output_format && !(has_tonemap && !has_hwdownload) {
             extend(&mut cmd, &["-hwaccel_output_format:v", "cuda"]);
         }
     }
@@ -252,35 +293,8 @@ pub fn build(s: &Settings, job: &Job<'_>) -> Result<Vec<String>, String> {
         ]);
     }
 
-    let mut vf = Vec::new();
-    let fps = if s.fps_option == "custom" {
-        if s.custom_fps.is_empty() {
-            return Err("Please specify custom FPS.".into());
-        }
-        s.custom_fps.as_str()
-    } else {
-        s.fps_option.as_str()
-    };
-    if fps != "source" {
-        vf.push(format!("fps={fps}"));
-    }
-    let width = if s.video_format_option == "custom" {
-        if s.custom_video_width.is_empty() {
-            return Err("Please specify custom video width.".into());
-        }
-        s.custom_video_width.as_str()
-    } else {
-        s.video_format_option.as_str()
-    };
-    if width != "source" {
-        vf.push(format!("scale={width}:-2:flags={}", s.interpolation_algo));
-    }
-    let extra_vf = s.additional_filter_options.trim();
-    if !extra_vf.is_empty() {
-        vf.push(extra_vf.to_owned());
-    }
-    if !vf.is_empty() && !other.iter().any(|a| a == "-filter_complex") {
-        extend(&mut cmd, &["-vf", &vf.join(",")]);
+    if let Some(chain) = &vf_chain {
+        extend(&mut cmd, &["-vf", chain]);
     }
     if s.fps_mode != "auto" {
         extend(&mut cmd, &["-fps_mode", &s.fps_mode]);
@@ -326,6 +340,18 @@ pub fn build(s: &Settings, job: &Job<'_>) -> Result<Vec<String>, String> {
         extend(&mut cmd, &["-weighted_pred:v", "1", "-bf", "0"]);
     }
     cmd.extend(rate);
+    if has_tonemap {
+        for (flag, value) in [
+            ("-colorspace", "bt709"),
+            ("-color_primaries", "bt709"),
+            ("-color_trc", "bt709"),
+            ("-color_range", "tv"),
+        ] {
+            if !has_option(&other, flag) {
+                extend(&mut cmd, &[flag, value]);
+            }
+        }
+    }
     append_attachments(&mut cmd, output, &other);
     cmd.extend(other);
 
@@ -778,5 +804,70 @@ mod tests {
         let custom = split("ffmpeg -i a.mp4 -c copy b.mp4");
         let cmd = preview(Some(&custom), &Settings::default(), &job("new.mp4")).unwrap();
         assert_eq!(join(&cmd), r#"ffmpeg -i "C:\in put.mp4" -c copy new.mp4"#);
+    }
+
+    #[test]
+    fn tonemap_drops_cuda_output_format_and_adds_sdr_color_tags() {
+        let hdr_filter = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=mobius:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p";
+        let s = Settings {
+            cuda_output_format: true,
+            additional_filter_options: hdr_filter.into(),
+            ..Default::default()
+        };
+        let cmd = build(&s, &job("out.mp4")).unwrap().join(" ");
+        assert!(cmd.contains("-hwaccel:v cuda"), "{cmd}");
+        assert!(!cmd.contains("-hwaccel_output_format:v cuda"), "{cmd}");
+        assert!(
+            cmd.contains("-colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv"),
+            "{cmd}"
+        );
+
+        let with_hwdownload = Settings {
+            cuda_output_format: true,
+            additional_filter_options: format!("hwdownload,format=p010le,{hdr_filter}"),
+            ..Default::default()
+        };
+        let cmd = build(&with_hwdownload, &job("out.mp4")).unwrap().join(" ");
+        assert!(cmd.contains("-hwaccel_output_format:v cuda"), "{cmd}");
+        assert!(
+            cmd.contains("-colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv"),
+            "{cmd}"
+        );
+    }
+
+    #[test]
+    fn cuda_output_format_stays_for_empty_vf_and_scale_cuda() {
+        for vf in ["", "scale_cuda=1920:-1:interp_algo=bilinear", "tonemap_cuda=tonemap=mobius"] {
+            let s = Settings {
+                cuda_output_format: true,
+                additional_filter_options: vf.into(),
+                ..Default::default()
+            };
+            let cmd = build(&s, &job("out.mp4")).unwrap().join(" ");
+            assert!(cmd.contains("-hwaccel_output_format:v cuda"), "{cmd}");
+            assert!(!cmd.contains("-colorspace"), "{cmd}");
+            assert!(!cmd.contains("-color_primaries"), "{cmd}");
+            assert!(!cmd.contains("-color_trc"), "{cmd}");
+            assert!(!cmd.contains("-color_range"), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn tonemap_does_not_duplicate_user_color_tags() {
+        let s = Settings {
+            additional_filter_options: "tonemap=tonemap=mobius".into(),
+            additional_options: "-colorspace smpte170m -color_range:v pc".into(),
+            ..Default::default()
+        };
+        let args = build(&s, &job("out.mp4")).unwrap();
+        let count = |flag: &str| args.iter().filter(|a| a.as_str() == flag || a.starts_with(&format!("{flag}:"))).count();
+        assert_eq!(count("-colorspace"), 1);
+        assert_eq!(count("-color_primaries"), 1);
+        assert_eq!(count("-color_trc"), 1);
+        assert_eq!(count("-color_range"), 1);
+
+        let cmd = args.join(" ");
+        assert!(cmd.contains("-color_primaries bt709 -color_trc bt709"), "{cmd}");
+        assert!(cmd.contains("-colorspace smpte170m -color_range:v pc"), "{cmd}");
     }
 }

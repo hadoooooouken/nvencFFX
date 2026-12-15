@@ -98,8 +98,8 @@ pub const QUICK_BUTTONS: [&[(&str, Quick)]; 3] = [
         (
             "HDR to SDR",
             Quick::Video(
-                "zscale=transfer=linear:npl=100,tonemap=tonemap=hable:desat=0,\
-                 zscale=transfer=bt709:matrix=bt709:primaries=bt709",
+                "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,\
+                 tonemap=tonemap=mobius:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p",
             ),
         ),
     ],
@@ -145,5 +145,22 @@ mod tests {
         s.additional_options = "-ac 6 -y".into();
         set_stereo_out(&mut s);
         assert_eq!(s.additional_options, "-ac 2 -y");
+    }
+
+    #[test]
+    fn hdr_to_sdr_button_sets_expected_filter_chain() {
+        let hdr_to_sdr = QUICK_BUTTONS
+            .iter()
+            .flat_map(|row| row.iter())
+            .find_map(|(label, quick)| (*label == "HDR to SDR").then_some(quick))
+            .expect("HDR to SDR quick button exists");
+
+        let mut s = Settings::default();
+        apply(&mut s, hdr_to_sdr);
+        assert_eq!(
+            s.additional_filter_options,
+            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,\
+             tonemap=tonemap=mobius:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+        );
     }
 }
