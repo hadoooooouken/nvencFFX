@@ -1,5 +1,7 @@
 //! Frame preview above the trim slider while the mouse button is held on it.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 use eframe::egui::{
@@ -27,8 +29,8 @@ pub(super) struct Thumbnail {
     slider: Rect,
     /// The next frame to grab, and from when.
     wanted: Option<(Request, Instant)>,
-    /// The frame being grabbed.
-    pending: Option<(Request, Receiver<Option<Frame>>)>,
+    /// The frame being grabbed, with its cancellation flag.
+    pending: Option<(Request, Arc<AtomicBool>, Receiver<Option<Frame>>)>,
     /// What the box shows: the frame, or `None` for "Preview unavailable".
     shown: Option<(f32, Option<TextureHandle>)>,
 }
@@ -41,25 +43,34 @@ impl Default for Thumbnail {
 
 impl Thumbnail {
     /// Called every frame with the slider: a press asks for a frame at once, a drag
-    /// after [`DEBOUNCE`], a release hides the box.
-    pub fn track(&mut self, slider: Rect, held: bool, moved: bool, x: f32, seconds: f64) {
+    /// after [`DEBOUNCE`], a release cancels any in-flight grab and hides the box.
+    pub fn track(&mut self, ctx: &egui::Context, slider: Rect, held: bool, moved: bool, x: f32, seconds: f64) {
         let now = Instant::now();
         self.slider = slider;
         let request = Request { x, seconds };
         if held && !self.held {
             self.wanted = Some((request, now));
+            ctx.request_repaint();
         } else if held && moved {
             self.wanted = Some((request, now + DEBOUNCE));
+            ctx.request_repaint_after(DEBOUNCE);
         } else if !held && self.held {
             self.wanted = None;
             self.shown = None;
+            self.cancel_pending();
         }
         self.held = held;
     }
 
-    /// Starts due requests (one ffmpeg at a time) and takes finished frames.
+    fn cancel_pending(&mut self) {
+        if let Some((_, cancel, _)) = self.pending.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Starts due requests (cancelling any stale ffmpeg) and takes finished frames.
     pub fn poll(&mut self, ctx: &egui::Context, ffmpeg: &str, input: &str) {
-        if let Some((request, rx)) = &self.pending
+        if let Some((request, _, rx)) = &self.pending
             && let Ok(frame) = rx.try_recv()
         {
             let x = request.x;
@@ -75,24 +86,26 @@ impl Thumbnail {
         let Some((request, due)) = self.wanted else { return };
         if !self.held || input.is_empty() || ffmpeg.is_empty() {
             self.wanted = None;
+            self.cancel_pending();
             return;
         }
         let now = Instant::now();
         if now < due {
-            ctx.request_repaint_after(due - now);
-            return;
-        }
-        if self.pending.is_some() {
+            ctx.request_repaint_after(due.saturating_duration_since(now));
             return;
         }
         self.wanted = None;
+        self.cancel_pending();
+        let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel();
-        let (ffmpeg, input, repaint) = (ffmpeg.to_owned(), input.to_owned(), ctx.clone());
+        let (ffmpeg, input, repaint, thread_cancel) = (ffmpeg.to_owned(), input.to_owned(), ctx.clone(), Arc::clone(&cancel));
         std::thread::spawn(move || {
-            let _ = tx.send(thumbnail::grab(&ffmpeg, &input, request.seconds));
-            repaint.request_repaint();
+            let _ = tx.send(thumbnail::grab(&ffmpeg, &input, request.seconds, &thread_cancel));
+            if !thread_cancel.load(Ordering::Relaxed) {
+                repaint.request_repaint();
+            }
         });
-        self.pending = Some((request, rx));
+        self.pending = Some((request, cancel, rx));
     }
 
     /// The box above the slider, centered on the requested position and kept inside
@@ -133,23 +146,37 @@ mod tests {
         let ctx = egui::Context::default();
         let slider = Rect::from_min_size(pos2(0.0, 300.0), vec2(672.0, 30.0));
         let mut t = Thumbnail::default();
-        t.track(slider, true, false, 100.0, 5.0);
+        t.track(&ctx, slider, true, false, 100.0, 5.0);
         let (request, due) = t.wanted.unwrap();
         assert_eq!(request, Request { x: 100.0, seconds: 5.0 });
         assert!(due <= Instant::now(), "a press asks at once");
 
-        t.track(slider, true, true, 200.0, 10.0);
+        t.track(&ctx, slider, true, true, 200.0, 10.0);
         assert!(t.wanted.unwrap().1 > Instant::now(), "a drag waits");
         t.poll(&ctx, "", "a.mp4");
         assert!(t.wanted.is_none() && t.pending.is_none(), "no ffmpeg, no preview");
 
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (_tx, rx) = channel();
+        t.pending = Some((Request { x: 1.0, seconds: 1.0 }, Arc::clone(&cancel), rx));
         t.shown = Some((200.0, None));
-        t.track(slider, false, false, 200.0, 10.0);
-        assert!(t.shown.is_none() && t.wanted.is_none());
+        t.track(&ctx, slider, false, false, 200.0, 10.0);
+        assert!(cancel.load(Ordering::Relaxed), "release cancels pending grab");
+        assert!(t.shown.is_none() && t.wanted.is_none() && t.pending.is_none());
+
+        // A due new request replaces and cancels the old pending grab
+        t.track(&ctx, slider, true, false, 150.0, 7.0);
+        let old_cancel = Arc::new(AtomicBool::new(false));
+        let (_tx, rx) = channel();
+        t.pending = Some((Request { x: 1.0, seconds: 1.0 }, Arc::clone(&old_cancel), rx));
+        t.poll(&ctx, "missing-ffmpeg", "a.mp4");
+        assert!(old_cancel.load(Ordering::Relaxed), "new request cancels stale grab");
+        assert!(t.wanted.is_none() && t.pending.is_some());
 
         // A frame that arrives after the release is dropped
         let (tx, rx) = channel();
-        t.pending = Some((Request { x: 1.0, seconds: 1.0 }, rx));
+        t.held = false;
+        t.pending = Some((Request { x: 1.0, seconds: 1.0 }, Arc::new(AtomicBool::new(false)), rx));
         tx.send(None).unwrap();
         t.poll(&ctx, "ffmpeg", "a.mp4");
         assert!(t.pending.is_none() && t.shown.is_none());

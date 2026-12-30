@@ -1,6 +1,14 @@
 # nvencFFX - Changelog
 
+## [2.1.3] - 2026-12-31
+- **Fixes**:
+    - Fixed trim slider thumbnail delays by requesting repaints on press/drag, cancelling stale in-flight `ffmpeg` processes, lowering per-attempt timeout to 2 seconds, and falling back to `-noaccurate_seek` on empty output or timeout (keeping CUDA `nv12` / `p010le` with CPU fallback).
+
 ## [2.1.2] - 2026-12-10
+- **HDR-to-SDR Conversion**:
+    - Reworked the built-in **HDR to SDR** quick filter using Mobius tone mapping, floating-point RGB processing (`gbrpf32le`), and explicit BT.709 SDR output (`yuv420p`).
+    - Fixed CUDA output format handling when using software-based tonemapping filters, avoiding incompatible hardware-frame output.
+    - Automatically applies BT.709 color metadata to tonemapped output while preserving explicitly specified user options.
 - **Fixes**:
     - Increased input probing limits (`-probesize 50M -analyzeduration 20M`) for `ffprobe` overview/stream detection and before `-i` in `ffmpeg` commands so high-bitrate MPEG-TS and other containers with delayed audio or subtitle streams are detected and mapped without dropping tracks.
 
